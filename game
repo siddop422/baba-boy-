@@ -1,0 +1,390 @@
+// ============================================================================
+//  beer_bottle.cpp — ultra-detailed procedural 3D beer bottle (single file)
+//
+//  Build : g++ -O2 -std=c++17 beer_bottle.cpp -o bottle
+//  Run   : ./bottle
+//  Out   : beer_bottle.obj + beer_bottle.mtl + beer_bottle_preview.bmp
+//
+//  Modeled: punt dome, bearing ring, heel, stipple knurl band, body, shoulder,
+//  neck, crown-cap bead + sealing rim, hollow interior (2.2mm wall), 330ml
+//  liquid w/ meniscus (fill height auto-solved), 21-tooth crimped crown cap
+//  (double shell + embossed ring), cap liner, wrap label + neck label.
+//  Smooth normals with sharp creases, seam-welded, full UVs. Units: meters.
+// ============================================================================
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <vector>
+#include <string>
+#include <algorithm>
+#include <functional>
+#include <fstream>
+#include <chrono>
+
+static const double PI = 3.14159265358979323846;
+static double cl(double x, double a, double b){ return x < a ? a : (x > b ? b : x); }
+static double ss(double x){ x = cl(x, 0, 1); return x * x * (3 - 2 * x); }
+
+// ---------------------------------------------------------------- math -----
+struct V3 { double x, y, z; };
+static V3 operator+(V3 a, V3 b){ return {a.x+b.x, a.y+b.y, a.z+b.z}; }
+static V3 operator-(V3 a, V3 b){ return {a.x-b.x, a.y-b.y, a.z-b.z}; }
+static V3 operator*(V3 a, double s){ return {a.x*s, a.y*s, a.z*s}; }
+static double dot(V3 a, V3 b){ return a.x*b.x + a.y*b.y + a.z*b.z; }
+static V3 cross(V3 a, V3 b){ return {a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x}; }
+static V3 norm(V3 a){ double l = std::sqrt(dot(a,a)); return l > 1e-12 ? a*(1.0/l) : V3{0,1,0}; }
+
+// ---------------------------------------------------------------- mesh -----
+struct Mesh {
+    std::string name, mtl;
+    std::vector<V3> p, n;
+    std::vector<double> u, v;
+    std::vector<int> idx;
+    std::vector<std::pair<int,int>> seams;
+    int vert(double x, double y, double z, double uu, double vv){
+        p.push_back({x,y,z}); u.push_back(uu); v.push_back(vv);
+        return (int)p.size() - 1;
+    }
+    void tri(int a, int b, int c){ idx.push_back(a); idx.push_back(b); idx.push_back(c); }
+    void finishNormals(){
+        n.assign(p.size(), {0,0,0});
+        for (size_t i = 0; i < idx.size(); i += 3){
+            int a=idx[i], b=idx[i+1], c=idx[i+2];
+            V3 e = cross(p[b]-p[a], p[c]-p[a]);           // area-weighted
+            n[a]=n[a]+e; n[b]=n[b]+e; n[c]=n[c]+e;
+        }
+        for (auto& s : seams){ V3 m = n[s.first]+n[s.second]; n[s.first]=m; n[s.second]=m; }
+        for (auto& nn : n) nn = norm(nn);
+    }
+};
+
+// Stitch rings of vertex ids into triangles. Identical consecutive rings are
+// crease breaks (skipped) -> sharp edges. Size-1 rings are poles -> fans.
+static void stitch(Mesh& m, const std::vector<std::vector<int>>& rings){
+    for (size_t i = 0; i + 1 < rings.size(); ++i){
+        const auto& A = rings[i]; const auto& B = rings[i+1];
+        if (A.empty() || B.empty()) continue;
+        V3 d = m.p[A[0]] - m.p[B[0]];
+        if (A.size() == B.size() && dot(d,d) < 1e-14) continue;   // crease gap
+        if (A.size() == 1){ for (size_t j=0;j+1<B.size();++j) m.tri(A[0],B[j],B[j+1]); }
+        else if (B.size() == 1){ for (size_t j=0;j+1<A.size();++j) m.tri(A[j],B[0],A[j+1]); }
+        else {
+            size_t S = std::min(A.size(), B.size());
+            for (size_t j=0;j+1<S;++j){ m.tri(A[j],B[j],B[j+1]); m.tri(A[j],B[j+1],A[j+1]); }
+        }
+    }
+}
+
+// ------------------------------------------------------------- profile -----
+struct P { double r, y; };
+using Prof = std::vector<P>;
+static void crease(Prof& p){ p.push_back(p.back()); }
+static void lineTo(Prof& p, double r, double y, double step){
+    P a = p.back(); double d = std::hypot(r-a.r, y-a.y);
+    int n = std::max(1, (int)std::ceil(d/step));
+    for (int k=1;k<=n;++k) p.push_back({a.r+(r-a.r)*k/n, a.y+(y-a.y)*k/n});
+}
+static void bezTo(Prof& p, double c1r,double c1y, double c2r,double c2y,
+                  double r,double y, int n){
+    P a = p.back();
+    for (int k=1;k<=n;++k){
+        double t=(double)k/n, s=1-t;
+        p.push_back({s*s*s*a.r + 3*s*s*t*c1r + 3*s*t*t*c2r + t*t*t*r,
+                     s*s*s*a.y + 3*s*s*t*c1y + 3*s*t*t*c2y + t*t*t*y});
+    }
+}
+
+// Revolve a closed (r,y) profile around Y. CCW loop => outward normals.
+static void lathe(Mesh& m, const Prof& pr, int seg,
+                  const std::function<double(double,double,double)>& disp = {}){
+    std::vector<double> arc(pr.size(), 0);
+    for (size_t i=1;i<pr.size();++i)
+        arc[i] = arc[i-1] + std::hypot(pr[i].r-pr[i-1].r, pr[i].y-pr[i-1].y);
+    double total = std::max(1e-9, arc.back());
+    std::vector<std::vector<int>> rings;
+    for (size_t i=0;i<pr.size();++i){
+        double vv = arc[i]/total; std::vector<int> ring;
+        if (pr[i].r < 1e-7){
+            ring.push_back(m.vert(0, pr[i].y, 0, 0.5, vv));
+        } else {
+            for (int j=0;j<=seg;++j){
+                double th = 2*PI*j/seg;
+                double r = pr[i].r + (disp ? disp(th, pr[i].y, pr[i].r) : 0.0);
+                ring.push_back(m.vert(r*std::cos(th), pr[i].y, r*std::sin(th),
+                                      (double)j/seg, vv));
+            }
+            m.seams.push_back({ring.front(), ring.back()});
+        }
+        rings.push_back(std::move(ring));
+    }
+    stitch(m, rings);
+}
+
+// ------------------------------------------------- glass bottle profile ----
+// All dimensions in mm. Classic 330ml longneck, Ø61 body, crown finish.
+static Prof glassProfile(size_t& innerStart){
+    Prof p;
+    p.push_back({0, 8.0});                              // punt apex (underside)
+    bezTo(p, 9,8, 16,4.6, 22.5,0.6, 26);                // punt dome
+    lineTo(p, 23.2,0.0, 0.6); crease(p);                // chamfer -> bearing
+    lineTo(p, 28.4,0.0, 1.4); crease(p);                // flat bearing ring
+    lineTo(p, 29.4,0.9, 0.5);                           // outer chamfer
+    bezTo(p, 30.3,1.9, 30.5,5.2, 30.5,12.0, 22);        // heel radius
+    lineTo(p, 30.5,13.0, 1.0);
+    lineTo(p, 30.5,27.5, 0.7);                          // dense: stipple band
+    lineTo(p, 30.5,138.0, 4.0);                         // straight body
+    bezTo(p, 30.5,164, 13.6,172, 11.0,198.0, 44);       // longneck shoulder
+    lineTo(p, 10.6,215.0, 1.4);                         // neck (slight taper)
+    bezTo(p, 12.5,215.7, 13.2,217.4, 13.2,219.6, 18);   // crown bead (lower)
+    bezTo(p, 13.2,221.8, 12.4,223.2, 10.6,223.5, 16);   // bead round-over
+    lineTo(p, 9.6,223.8, 0.5); crease(p);               // sealing rim (outer)
+    lineTo(p, 8.3,223.8, 0.7); crease(p);               // sealing rim (flat)
+    innerStart = p.size();                              // ---- interior ----
+    lineTo(p, 8.3,220.5, 1.4);                          // bore
+    bezTo(p, 8.3,218.6, 8.5,217.0, 8.5,215.0, 10);
+    lineTo(p, 8.7,198.0, 2.0);                          // inner neck
+    bezTo(p, 11.4,172, 28.3,166, 28.3,140.0, 40);       // inner shoulder
+    lineTo(p, 28.3,14.0, 5.0);                          // inner body (2.2 wall)
+    bezTo(p, 28.3,7.4, 26.8,4.4, 21.0,3.4, 18);         // inner heel
+    bezTo(p, 15.5,3.9, 8.5,10.4, 0.0,10.4, 24);         // inner punt -> axis
+    return p;
+}
+
+// Raised knurl dots (hex-packed) on the lower body — real conveyor grip detail.
+static std::function<double(double,double,double)> stippleFn(bool on){
+    if (!on) return {};
+    return [](double th, double y, double r) -> double {
+        if (r < 29.0 || y < 13.5 || y > 26.5) return 0.0;
+        const int COLS = 44; const double dth = 2*PI/COLS, rowH = 3.1, R = 30.5;
+        int r0 = (int)std::floor(y/rowH);
+        double best = 0;
+        for (int rr = r0-1; rr <= r0+1; ++rr){
+            double yy = (rr+0.5)*rowH, stag = (rr&1) ? 0.5 : 0.0;
+            int c0 = (int)std::floor(th/dth - stag);
+            for (int cc = c0-1; cc <= c0+1; ++cc){
+                double cx = (cc+0.5+stag)*dth, dth2 = th-cx;
+                dth2 -= 2*PI*std::round(dth2/(2*PI));
+                double d = std::hypot(dth2*R, y-yy)/1.35;
+                if (d < 1){ double b = std::cos(d*PI/2); best = std::max(best, b*b); }
+            }
+        }
+        return 0.45 * best * ss((y-13.5)/1.5) * ss((26.5-y)/1.5);
+    };
+}
+
+// -------------------------------------------------------------- liquid -----
+static const double INS = 0.28;   // liquid inset from inner glass wall (mm)
+static Prof liquidProfile(const Prof& g, size_t i0, double fillY){
+    Prof in(g.begin()+i0, g.end());
+    auto nrm = [&](size_t i){
+        size_t a = i ? i-1 : 0, b = std::min(i+1, in.size()-1);
+        double dr = in[b].r-in[a].r, dy = in[b].y-in[a].y, l = std::hypot(dr,dy);
+        return std::pair<double,double>{dy/l, -dr/l};   // into the cavity
+    };
+    size_t k = 1; while (k < in.size() && in[k].y > fillY) ++k;
+    if (k >= in.size()) k = in.size()-1;
+    double t = (in[k-1].y-fillY)/std::max(1e-9, in[k-1].y-in[k].y);
+    double cr = in[k-1].r + (in[k].r-in[k-1].r)*t;
+    auto nk = nrm(k);
+    double edgeR = std::max(0.5, cr + INS*nk.first), edgeY = fillY + INS*nk.second;
+    Prof pr;
+    pr.push_back({0, edgeY-0.55});                       // meniscus center
+    for (int s=1;s<6;++s){ double u=s/6.0; pr.push_back({edgeR*u, edgeY-0.55+0.55*u*u}); }
+    pr.push_back({edgeR, edgeY});
+    for (size_t i=k;i<in.size();++i){
+        if (in[i].r < 1e-7){ pr.push_back({0, in[i].y+INS}); continue; }
+        auto nn = nrm(i);
+        pr.push_back({std::max(0.0, in[i].r+INS*nn.first), in[i].y+INS*nn.second});
+    }
+    std::reverse(pr.begin(), pr.end());                  // CCW => outward
+    return pr;
+}
+static double revolveVolume(const Prof& pr){             // mm^3, frustum sum
+    double s = 0;
+    for (size_t i=0;i+1<pr.size();++i){
+        double r0=pr[i].r, r1=pr[i+1].r;
+        s += PI/3*(r0*r0+r0*r1+r1*r1)*(pr[i+1].y-pr[i].y);
+    }
+    return std::abs(s);
+}
+
+// ----------------------------------------------------------- crown cap -----
+// Real crown caps have 21 teeth. Double-shell sheet metal, crimped skirt,
+// scalloped edge, domed top with embossed ring. CCW row order => outward.
+static void buildCap(Mesh& m, int seg){
+    std::vector<std::vector<int>> rings; int row = 0; const int ROWS = 103;
+    const double TOP = 224.8, EDGE_Y = 223.9, SKIRT = 6.1, TEETH = 21;
+    auto addRow = [&](const std::function<void(double,double&,double&)>& f){
+        std::vector<int> ring; double r0, y0; f(0, r0, y0);
+        double vv = (double)row/ROWS;
+        if (r0 < 1e-7){ ring.push_back(m.vert(0, y0, 0, 0.5, vv)); }
+        else {
+            for (int j=0;j<=seg;++j){
+                double th=2*PI*j/seg, r, y; f(th, r, y);
+                ring.push_back(m.vert(r*std::cos(th), y, r*std::sin(th), (double)j/seg, vv));
+            }
+            m.seams.push_back({ring.front(), ring.back()});
+        }
+        rings.push_back(std::move(ring)); ++row;
+    };
+    auto skirt = [&](double t, double th, double& r, double& y, bool inner){
+        double w    = 0.5 + 0.5*std::cos(TEETH*th);
+        double base = 13.1 + 2.0*ss(t) - 2.2*ss((t-0.82)/0.18);   // flare + tuck
+        double amp  = 1.05*ss(std::min(1.0, 1.5*t)) * (inner?0.88:1.0);
+        double scal = 0.45*ss((t-0.75)/0.25) * (inner?0.88:1.0);
+        r = base + amp*w - (inner?0.22:0.0);
+        y = EDGE_Y - SKIRT*t - scal*w + (inner?0.22:0.0);
+    };
+    auto outerBottom = [&](double th,double&r,double&y){ skirt(1.0,th,r,y,false); };
+    addRow(outerBottom);                                             // edge, outer
+    addRow(outerBottom);                                             // crease dup
+    for (int k=29;k>=0;--k){ double t=k/30.0;
+        addRow([&](double th,double&r,double&y){ skirt(t,th,r,y,false); }); }
+    for (int k=3;k>=0;--k){ double a=k/4.0*PI/2;                     // round-over
+        addRow([&](double,double&r,double&y){ r=12.7+0.4*std::sin(a); y=EDGE_Y+0.9*std::cos(a); }); }
+    for (int i=14;i>=0;--i){ double t=i/15.0;                        // domed top
+        addRow([&](double,double&r,double&y){ r=12.7*t;
+            y=TOP+0.45*(1-t*t)+0.16*std::exp(-std::pow((r-9.4)/0.8,2)); }); }
+    for (int i=0;i<=15;++i){ double t=i/15.0;                        // inner top
+        addRow([&](double,double&r,double&y){ r=12.48*t; y=TOP-0.12+0.35*(1-t*t); }); }
+    for (int k=1;k<=4;++k){ double a=k/4.0*PI/2;                     // inner round
+        addRow([&](double,double&r,double&y){ r=12.7+0.4*std::sin(a)-0.22; y=EDGE_Y+0.9*std::cos(a)+0.22; }); }
+    for (int k=1;k<=30;++k){ double t=k/30.0;
+        addRow([&](double th,double&r,double&y){ skirt(t,th,r,y,true); }); }
+    addRow([&](double th,double&r,double&y){ skirt(1.0,th,r,y,true); }); // crease dup
+    addRow(outerBottom);                                             // close edge
+    stitch(m, rings);
+}
+
+// --------------------------------------------------------------- labels ----
+static Prof rectBand(double r0,double r1,double y0,double y1){
+    Prof p;
+    p.push_back({r0,y0}); p.push_back({r1,y0}); crease(p);
+    p.push_back({r1,y1}); crease(p); p.push_back({r0,y1}); crease(p);
+    p.push_back({r0,y0});
+    return p;
+}
+
+// ------------------------------------------------------------ OBJ / MTL ----
+static void exportOBJ(const std::string& base, const std::vector<Mesh*>& parts,
+                      double scale, bool mm){
+    FILE* f = std::fopen((base+".obj").c_str(), "w");
+    std::fprintf(f, "# Procedural longneck beer bottle — beer_bottle.cpp\n");
+    std::fprintf(f, "# Units: %s | liquid: 330 ml\n", mm?"millimeters":"meters");
+    std::fprintf(f, "mtllib %s.mtl\n", base.c_str());
+    int off = 1;
+    for (const Mesh* m : parts){
+        std::fprintf(f, "o %s\nusemtl %s\n", m->name.c_str(), m->mtl.c_str());
+        for (auto& p : m->p) std::fprintf(f, "v %.6f %.6f %.6f\n", p.x*scale, p.y*scale, p.z*scale);
+        for (size_t i=0;i<m->u.size();++i) std::fprintf(f, "vt %.4f %.4f\n", m->u[i], m->v[i]);
+        for (auto& n : m->n) std::fprintf(f, "vn %.4f %.4f %.4f\n", n.x, n.y, n.z);
+        for (size_t i=0;i<m->idx.size();i+=3){
+            int a=m->idx[i]+off, b=m->idx[i+1]+off, c=m->idx[i+2]+off;
+            std::fprintf(f, "f %d/%d/%d %d/%d/%d %d/%d/%d\n", a,a,a, b,b,b, c,c,c);
+        }
+        off += (int)m->p.size();
+    }
+    std::fclose(f);
+}
+static void writeMTL(const std::string& base){
+    std::ofstream f(base+".mtl");
+    f << "# Blender: glass -> Transmission 1, Roughness 0.04, IOR 1.52, amber base color\n"
+         "# liquid -> Transmission 1, IOR 1.345, deep amber | cap -> Metallic 1\n"
+         "newmtl glass_amber\nKa 0 0 0\nKd 0.36 0.17 0.04\nKs 1 1 1\nNs 700\n"
+         "Ni 1.52\nd 1\nTf 0.62 0.34 0.10\nillum 6\nPr 0.04\nPm 0\n\n"
+         "newmtl liquid_amber\nKa 0 0 0\nKd 0.75 0.38 0.02\nKs 1 1 1\nNs 500\n"
+         "Ni 1.345\nd 0.98\nTf 0.80 0.50 0.10\nillum 6\nPr 0.02\nPm 0\n\n"
+         "newmtl cap_gold\nKa 0 0 0\nKd 0.83 0.60 0.16\nKs 1 0.95 0.8\nNs 180\n"
+         "Ni 1.5\nd 1\nillum 2\nPr 0.32\nPm 1.0\n\n"
+         "newmtl cap_liner\nKa 0 0 0\nKd 0.92 0.92 0.90\nKs 0.2 0.2 0.2\nNs 20\nd 1\nillum 2\nPr 0.6\n\n"
+         "newmtl label_paper\nKa 0 0 0\nKd 0.94 0.91 0.84\nKs 0.15 0.15 0.15\nNs 12\nd 1\nillum 2\nPr 0.55\n\n"
+         "newmtl label_neck\nKa 0 0 0\nKd 0.62 0.08 0.08\nKs 0.3 0.3 0.3\nNs 30\nd 1\nillum 2\nPr 0.4\n";
+}
+
+// ------------------------------------------------- software BMP preview ----
+struct C3 { float r, g, b; };
+struct PrevMat { V3 kd; double spec, shin, rim; };
+static PrevMat prevMat(const std::string& s){
+    if (s=="glass_amber")  return {{0.50,0.24,0.06}, 1.6, 140, 0.55};
+    if (s=="liquid_amber") return {{0.72,0.36,0.03}, 1.0,  90, 0.30};
+    if (s=="cap_gold")     return {{0.85,0.62,0.18}, 1.3,  50, 0.30};
+    if (s=="cap_liner")    return {{0.90,0.90,0.88}, 0.2,  20, 0.05};
+    if (s=="label_neck")   return {{0.62,0.08,0.08}, 0.3,  30, 0.10};
+    return {{0.93,0.90,0.82}, 0.18, 14, 0.06};
+}
+static void put32(unsigned char* h, int v){ h[0]=v&255; h[1]=(v>>8)&255; h[2]=(v>>16)&255; h[3]=(v>>24)&255; }
+static void writeBMP(const std::string& path, int W, int H, const std::vector<unsigned char>& rgb){
+    int stride=W*3, pad=(4-stride%4)%4, sz=54+(stride+pad)*H;
+    unsigned char h[54]={0}; h[0]='B'; h[1]='M'; put32(h+2,sz); h[10]=54; h[14]=40;
+    put32(h+18,W); put32(h+22,H); h[26]=1; h[28]=24; put32(h+34,(stride+pad)*H);
+    std::ofstream f(path, std::ios::binary);
+    f.write((char*)h,54);
+    std::vector<unsigned char> row(stride+pad,0);
+    for (int y=H-1;y>=0;--y){
+        for (int x=0;x<W;++x){
+            const unsigned char* s=&rgb[(y*W+x)*3];
+            row[x*3]=s[2]; row[x*3+1]=s[1]; row[x*3+2]=s[0];
+        }
+        f.write((char*)row.data(), row.size());
+    }
+}
+static void renderPreview(const std::vector<Mesh*>& parts, const std::string& path){
+    const int W=1000, H=1400, SS=2, RW=W*SS, RH=H*SS;
+    std::vector<V3> Pp, Nn; std::vector<int> Ix; std::vector<PrevMat> vm;
+    for (const Mesh* m : parts){
+        int off=(int)Pp.size(); PrevMat pm=prevMat(m->mtl);
+        for (auto& p : m->p) Pp.push_back(p);
+        for (auto& n : m->n) Nn.push_back(n);
+        for (size_t i=0;i<m->p.size();++i) vm.push_back(pm);
+        for (int i : m->idx) Ix.push_back(i+off);
+    }
+    V3 eye{175,205,335}, tgt{0,110,0};
+    V3 fw=norm(tgt-eye), rt=norm(cross(fw,{0,1,0})), up=cross(rt,fw);
+    double f=(RH*0.5)/std::tan(36*PI/360);
+    V3 L1=norm({-0.45,0.8,0.5}), L2=norm({0.7,0.15,0.45}), L3=norm({0.15,0.35,-1.0});
+    V3 C1{1.25,1.18,1.05}, C2{0.30,0.34,0.42}, C3l{0.9,0.95,1.0};
+    size_t N=Pp.size();
+    std::vector<double> sx(N), sy(N), iz(N); std::vector<C3> vc(N); std::vector<char> ok(N,0);
+    for (size_t i=0;i<N;++i){
+        V3 d=Pp[i]-eye; double z=dot(d,fw);
+        if (z<2) continue;
+        ok[i]=1; sx[i]=RW*0.5+f*dot(d,rt)/z; sy[i]=RH*0.5-f*dot(d,up)/z; iz[i]=1/z;
+        V3 n=Nn[i], V=norm(eye-Pp[i]); const PrevMat& mt=vm[i];
+        double df1=std::max(0.0,dot(n,L1)), df2=std::max(0.0,dot(n,L2)), df3=std::max(0.0,dot(n,L3));
+        V3 H1=norm(L1+V), H3=norm(L3+V);
+        double sp=std::pow(std::max(0.0,dot(n,H1)),mt.shin)*mt.spec
+                 +std::pow(std::max(0.0,dot(n,H3)),mt.shin)*mt.spec*0.6;
+        double fr=std::pow(1.0-std::max(0.0,dot(n,V)),3.0)*mt.rim;
+        V3 c = mt.kd*(0.16 + df1*1.0) + C1*(df1*0.0) // diffuse below
+             + V3{mt.kd.x*(C1.x*df1+C2.x*df2+C3l.x*df3*0.5),
+                  mt.kd.y*(C1.y*df1+C2.y*df2+C3l.y*df3*0.5),
+                  mt.kd.z*(C1.z*df1+C2.z*df2+C3l.z*df3*0.5)}
+             + V3{sp+fr*0.8, sp+fr*0.9, sp+fr*1.0};
+        vc[i]={(float)c.x,(float)c.y,(float)c.z};
+    }
+    std::vector<float> zb((size_t)RW*RH, 1e30f);
+    std::vector<C3> cb((size_t)RW*RH);
+    for (int y=0;y<RH;++y){
+        double t=(double)y/RH;
+        C3 bg{(float)(0.18-0.145*t),(float)(0.20-0.165*t),(float)(0.24-0.19*t)};
+        for (int x=0;x<RW;++x) cb[(size_t)y*RW+x]=bg;
+    }
+    for (size_t t=0;t<Ix.size();t+=3){
+        int i0=Ix[t], i1=Ix[t+1], i2=Ix[t+2];
+        if (!ok[i0]||!ok[i1]||!ok[i2]) continue;
+        double x0=sx[i0],y0=sy[i0],x1=sx[i1],y1=sy[i1],x2=sx[i2],y2=sy[i2];
+        int minX=std::max(0,(int)std::floor(std::min({x0,x1,x2})));
+        int maxX=std::min(RW-1,(int)std::ceil(std::max({x0,x1,x2})));
+        int minY=std::max(0,(int)std::floor(std::min({y0,y1,y2})));
+        int maxY=std::min(RH-1,(int)std::ceil(std::max({y0,y1,y2})));
+        double area=(x1-x0)*(y2-y0)-(x2-x0)*(y1-y0);
+        if (std::abs(area)<1e-9) continue;
+        double invA=1/area, iz0=iz[i0], iz1=iz[i1], iz2=iz[i2];
+        C3 c0=vc[i0], c1=vc[i1], c2=vc[i2];
+        for (int y=minY;y<=maxY;++y){
+            double py=y+0.5;
+            for (int x=minX;x<=maxX;++x){
+                double px=x+0.5;
+                double w0=((x1-px)*(y2-py)-(x2-px)*(y1-py))*invA;
+                double w1=((x2-px)*(y0-py)-(x0-px)*(y2-py)
